@@ -37,6 +37,8 @@ version:
   latest: "&a目前已是最新版本"
   dev: "&e目前版本比 GitHub 新（開發版）"
   join-notify: "&e[HttpHub] 有新版本 &f{latest}&e（目前 {current}），下載：&f{url}"
+  # 其他插件（登記集中檢查的）有新版本時的登入提醒
+  plugin-update: "&e插件 &b{plugin} &e有新版本 &a{latest} &7（目前 {current}）&8- {url}"
   reason-no-release: "目前還沒有發佈版本"
   reason-http: "GitHub 回應 {code}"
   reason-no-tag: "讀不到版本號"

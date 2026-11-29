@@ -1,7 +1,5 @@
 package clre20.httpHub.update;
 
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -59,42 +57,18 @@ public final class UpdateChecker {
         // 無常駐線程，不需關閉
     }
 
-        private CompletableFuture<Result> fetch() {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                String targetUrl = "https://api.github.com/repos/" + REPO + "/releases/latest";
-                java.net.URI uri = java.net.URI.create(targetUrl);
-                java.net.HttpURLConnection conn = (java.net.HttpURLConnection) uri.toURL().openConnection();
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(10000);
-                conn.setRequestProperty("Accept", "application/vnd.github+json");
-                conn.setRequestProperty("User-Agent", "HttpHub/" + this.current);
-                int code = conn.getResponseCode();
-                if (code == 404) {
-                    conn.disconnect();
-                    return failed("version.reason-no-release", "");
-                }
-                if (code != 200) {
-                    conn.disconnect();
-                    return failed("version.reason-http", String.valueOf(code));
-                }
-                String body;
-                try (java.io.InputStream in = conn.getInputStream()) {
-                    body = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-                } finally {
-                    conn.disconnect();
-                }
-                JsonObject json = JsonParser.parseString(body).getAsJsonObject();
-                if (!json.has("tag_name")) {
-                    return failed("version.reason-no-tag", "");
-                }
-                String latest = strip(json.get("tag_name").getAsString());
-                int cmp = compare(latest, strip(this.current));
-                Status status = cmp > 0 ? Status.NEWER : cmp < 0 ? Status.DEV : Status.LATEST;
-                return new Result(status, this.current, latest, null, null);
-            } catch (Exception t) {
+    /** 讀 github.com 的轉址取得最新版本（不走 api.github.com，不受每小時 60 次限制）。 */
+    private CompletableFuture<Result> fetch() {
+        return UpdateLookup.latest(REPO, "UpdateCheck/" + this.current).handle((latest, err) -> {
+            if (err != null) {
                 return failed("version.reason-offline", "");
             }
+            if (latest == null) {
+                return failed("version.reason-no-release", "");
+            }
+            int cmp = UpdateLookup.compare(latest, this.current);
+            Status status = cmp > 0 ? Status.NEWER : cmp < 0 ? Status.DEV : Status.LATEST;
+            return new Result(status, this.current, latest, null, null);
         });
     }
 
@@ -104,32 +78,11 @@ public final class UpdateChecker {
 
     /** 去掉標籤的 v 前綴。 */
     static String strip(String v) {
-        String s = v.trim();
-        if (s.startsWith("v") || s.startsWith("V")) {
-            s = s.substring(1);
-        }
-        return s;
+        return UpdateLookup.strip(v);
     }
 
-    /** 比較 1.2.3 格式的版本號。 */
+    /** 比較版本號（預發布版本比正式版舊）。 */
     static int compare(String a, String b) {
-        String[] x = a.split("[.\\-+]");
-        String[] y = b.split("[.\\-+]");
-        for (int i = 0; i < Math.max(x.length, y.length); i++) {
-            int xi = i < x.length ? num(x[i]) : 0;
-            int yi = i < y.length ? num(y[i]) : 0;
-            if (xi != yi) {
-                return Integer.compare(xi, yi);
-            }
-        }
-        return 0;
-    }
-
-    private static int num(String s) {
-        try {
-            return Integer.parseInt(s.replaceAll("[^0-9]", ""));
-        } catch (NumberFormatException e) {
-            return 0;
-        }
+        return UpdateLookup.compare(a, b);
     }
 }

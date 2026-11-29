@@ -2,8 +2,6 @@ package clre20.httpHub.client;
 
 import clre20.httpHub.HttpHub;
 import clre20.httpHub.api.HttpHubClientService;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -43,6 +41,10 @@ public final class ClientHubManager implements HttpHubClientService, Listener {
         volatile boolean hasUpdate = false;
         volatile String reason = "";
         volatile long lastActive = System.currentTimeMillis();
+        volatile long checkedAt;
+        volatile boolean checkOnStartup = true;
+        volatile boolean notifyOnJoin = true;
+        java.io.File configFile;
 
         PluginRecord(String pluginName, String repo, String currentVersion, String permission, Consumer<UpdateInfo> callback) {
             this.pluginName = pluginName;
@@ -99,101 +101,148 @@ public final class ClientHubManager implements HttpHubClientService, Listener {
         return client.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
     }
 
+    /** 檢查結果快取 10 分鐘；沒有定時輪詢，只在登記時與管理員登入（快取過期）時查詢。 */
+    private static final long CACHE_MILLIS = 10 * 60 * 1000L;
+
+    /**
+     * 登記集中更新檢查。會讀插件 config.yml 的 update-checker 開關（check-on-startup／notify-on-join，
+     * 舊寫法 enabled／notify-op 也認得），關掉的就不檢查或不提醒。
+     */
     @Override
     public void registerUpdateCheck(Plugin caller, String repo, String currentVersion, String permission, Consumer<UpdateInfo> callback) {
         String name = caller != null ? caller.getName() : "Unknown";
         PluginRecord rec = new PluginRecord(name, repo, currentVersion, permission, callback);
+        rec.configFile = caller == null ? null : new java.io.File(caller.getDataFolder(), "config.yml");
         registeredPlugins.put(name, rec);
         plugin.getLogger().info("[Audit] 插件 '" + name + "' 向 HttpHub 登記了集中更新檢查 (Repo: " + repo + ", 目前版本: " + currentVersion + ")");
-
-        // 非同步背景檢查更新
-        checkPluginUpdate(rec);
+        // 讀設定與查詢都在虛擬執行緒，不佔主執行緒
+        Thread.ofVirtual().name("HttpHub-update-register").start(() -> {
+            readToggles(rec);
+            if (rec.checkOnStartup) {
+                checkPluginUpdate(rec, null);
+            } else {
+                rec.latestVersion = "未檢查（已關閉）";
+            }
+        });
     }
 
-    private void checkPluginUpdate(PluginRecord rec) {
+    /** 讀插件 config.yml 的 update-checker 開關（找不到時預設開啟）。 */
+    private static void readToggles(PluginRecord rec) {
+        if (rec.configFile == null || !rec.configFile.isFile()) {
+            return;
+        }
+        org.bukkit.configuration.file.YamlConfiguration y =
+                org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(rec.configFile);
+        Boolean startup = null;
+        Boolean join = null;
+        for (String key : y.getKeys(true)) {
+            if (!(y.get(key) instanceof Boolean b)) {
+                continue;
+            }
+            if (startup == null && (key.endsWith("update-checker.check-on-startup") || key.endsWith("update-checker.enabled"))) {
+                startup = b;
+            } else if (join == null && (key.endsWith("update-checker.notify-on-join") || key.endsWith("update-checker.notify-op"))) {
+                join = b;
+            }
+        }
+        // update-checker.enabled 是「整個關掉」：連登入提醒也不做
+        boolean disabledAll = Boolean.FALSE.equals(y.get(findKey(y, "update-checker.enabled")));
+        rec.checkOnStartup = startup == null || startup;
+        rec.notifyOnJoin = !disabledAll && (join == null || join);
+    }
+
+    private static String findKey(org.bukkit.configuration.file.YamlConfiguration y, String suffix) {
+        for (String key : y.getKeys(true)) {
+            if (key.endsWith(suffix)) {
+                return key;
+            }
+        }
+        return "\u0000";
+    }
+
+    /**
+     * 查詢最新版本（讀 github.com 的轉址，不受 API 每小時 60 次限制）。快取未過期時直接用快取。
+     *
+     * @param then 完成後在虛擬執行緒呼叫（可為 null）
+     */
+    private void checkPluginUpdate(PluginRecord rec, Runnable then) {
         if (rec.repo == null || rec.repo.isBlank()) {
             return;
         }
-        String url = "https://api.github.com/repos/" + rec.repo + "/releases/latest";
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("User-Agent", "HttpHub-Central-UpdateChecker")
-                .header("Accept", "application/vnd.github+json")
-                .timeout(Duration.ofSeconds(10))
-                .GET()
-                .build();
-
-        client.sendAsync(req, HttpResponse.BodyHandlers.ofString())
-                .thenAccept(res -> {
-                    rec.lastActive = System.currentTimeMillis();
-                    if (res.statusCode() == 200) {
-                        try {
-                            JsonObject obj = JsonParser.parseString(res.body()).getAsJsonObject();
-                            if (obj.has("tag_name")) {
-                                String tag = obj.get("tag_name").getAsString().replaceAll("^[vV]", "").trim();
-                                rec.latestVersion = tag;
-                                int cmp = compareVersion(tag, rec.currentVersion);
-                                rec.hasUpdate = cmp > 0;
-                                rec.reason = rec.hasUpdate ? "發現新版本: " + tag : (cmp < 0 ? "開發版" : "已是最新版");
-                            }
-                        } catch (Exception e) {
-                            rec.latestVersion = "解析失敗";
-                            rec.reason = e.getMessage();
-                        }
-                    } else if (res.statusCode() == 403 || res.statusCode() == 429) {
-                        rec.latestVersion = "查詢受限 (Rate Limit)";
-                        rec.reason = "HTTP " + res.statusCode();
-                    } else {
-                        rec.latestVersion = "查詢失敗 (" + res.statusCode() + ")";
-                        rec.reason = "HTTP " + res.statusCode();
-                    }
-
-                    UpdateInfo info = new UpdateInfo(rec.pluginName, rec.currentVersion, rec.latestVersion, rec.hasUpdate, rec.reason);
-                    if (rec.callback != null) {
-                        try {
-                            rec.callback.accept(info);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                })
-                .exceptionally(err -> {
-                    rec.latestVersion = "連線失敗";
-                    rec.reason = err.getMessage();
-                    return null;
-                });
+        long now = System.currentTimeMillis();
+        if (now - rec.checkedAt < CACHE_MILLIS) {
+            if (then != null) {
+                then.run();
+            }
+            return;
+        }
+        rec.checkedAt = now;
+        rec.requests.incrementAndGet();
+        clre20.httpHub.update.UpdateLookup.latest(rec.repo, "HttpHub-Central-UpdateChecker").whenComplete((tag, err) -> {
+            rec.lastActive = System.currentTimeMillis();
+            if (err != null) {
+                rec.latestVersion = "連線失敗";
+                rec.reason = String.valueOf(err.getCause() != null ? err.getCause().getMessage() : err.getMessage());
+                rec.hasUpdate = false;
+                rec.checkedAt = 0; // 失敗不快取，下次再試
+            } else if (tag == null) {
+                rec.latestVersion = "尚無發布版本";
+                rec.reason = "";
+                rec.hasUpdate = false;
+            } else {
+                rec.latestVersion = tag;
+                int cmp = clre20.httpHub.update.UpdateLookup.compare(tag, rec.currentVersion);
+                rec.hasUpdate = cmp > 0;
+                rec.reason = rec.hasUpdate ? "發現新版本: " + tag : (cmp < 0 ? "開發版" : "已是最新版");
+            }
+            if (rec.callback != null) {
+                try {
+                    rec.callback.accept(new UpdateInfo(rec.pluginName, rec.currentVersion, rec.latestVersion, rec.hasUpdate, rec.reason));
+                } catch (Throwable ignored) {
+                }
+            }
+            if (then != null) {
+                then.run();
+            }
+        });
     }
 
-    private int compareVersion(String a, String b) {
-        String[] pa = a.replaceAll("[^0-9.]", "").split("\\.");
-        String[] pb = b.replaceAll("[^0-9.]", "").split("\\.");
-        int len = Math.max(pa.length, pb.length);
-        for (int i = 0; i < len; i++) {
-            int va = i < pa.length && !pa[i].isEmpty() ? Integer.parseInt(pa[i]) : 0;
-            int vb = i < pb.length && !pb[i].isEmpty() ? Integer.parseInt(pb[i]) : 0;
-            if (va != vb) return Integer.compare(va, vb);
-        }
-        return 0;
+    /** 這位玩家要收到哪些插件的提醒（OP 或有該插件的權限，且插件沒關掉登入提醒）。 */
+    private static boolean wants(Player p, PluginRecord r) {
+        return r.notifyOnJoin && (p.isOp() || (r.permission != null && !r.permission.isEmpty() && p.hasPermission(r.permission)));
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player p = event.getPlayer();
-        if (!p.isOp()) {
-            boolean hasAny = registeredPlugins.values().stream()
-                    .anyMatch(r -> r.permission != null && !r.permission.isEmpty() && p.hasPermission(r.permission));
-            if (!hasAny) return;
+        boolean any = false;
+        for (PluginRecord r : registeredPlugins.values()) {
+            if (wants(p, r)) {
+                any = true;
+                break;
+            }
         }
-
-        // 登入 3 秒後提醒
+        if (!any) {
+            return;
+        }
+        java.util.UUID id = p.getUniqueId();
+        // 登入 3 秒後提醒；快取過期的插件先重新查詢（每個插件 10 分鐘最多查一次）
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
-            if (!p.isOnline()) return;
+            Player pl = Bukkit.getPlayer(id);
+            if (pl == null) return;
             for (PluginRecord r : registeredPlugins.values()) {
-                if (r.hasUpdate) {
-                    if (p.isOp() || (r.permission != null && p.hasPermission(r.permission))) {
-                        p.sendMessage("§e[HttpHub] 插件 §b" + r.pluginName + " §e有新版本可更新：§a" + r.latestVersion
-                                + " §7(目前: " + r.currentVersion + ") §8- https://github.com/" + r.repo + "/releases");
-                    }
-                }
+                if (!wants(pl, r)) continue;
+                checkPluginUpdate(r, () -> {
+                    if (!r.hasUpdate || !plugin.isEnabled()) return;
+                    Bukkit.getScheduler().runTask(plugin, () -> {
+                        Player again = Bukkit.getPlayer(id);
+                        if (again != null) {
+                            plugin.messages().send(again, "version.plugin-update", "plugin", r.pluginName,
+                                    "latest", r.latestVersion, "current", r.currentVersion,
+                                    "url", "https://github.com/" + r.repo + "/releases");
+                        }
+                    });
+                });
             }
         }, 60L);
     }
