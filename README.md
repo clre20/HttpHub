@@ -1,88 +1,99 @@
 # HttpHub
 
-HttpHub 是一款專為 Paper 26.x 伺服器設計的共用 HTTP 伺服器與集中外聯 HTTP 網關插件。
+HttpHub 是 Paper 伺服器的共用 HTTP 伺服器與集中外聯 HTTP 網關插件。
 
-在伺服器運作中，許多插件需要提供 HTTP 服務（例如發送自訂唱片資源包、提供網頁面板、Webhook 接收）或對外發送 HTTP 請求（例如檢查 GitHub Releases 更新、呼叫第三方 API）。若各插件各自開啟一個端口，將造成防火牆設定混亂並容易引發端口衝突；若各插件各自維護獨立的 `HttpClient` 與執行緒池，更會導致 JVM 虛擬執行緒與 Selector 數量失控。
+許多插件需要提供 HTTP 服務（例如發送資源包、網頁面板、接收 Webhook），或對外發送 HTTP 請求（例如檢查 GitHub 更新、呼叫第三方 API）。各插件各開一個端口，會讓防火牆設定變亂、容易撞端口；各自維護 `HttpClient` 與執行緒池，則會讓執行緒數量失控。
 
 裝了 HttpHub 之後：
-1. **內部掛載**：所有支援的插件都共用同一個 HTTP 服務端口，各自掛載於專屬子路徑（如 `/<插件名稱>/...`）。
-2. **集中外聯**：所有外部插件皆可透過 `HttpHubAPI` 發起非同步 HTTP 請求與登記更新檢查，全服共用由 **Java 25 原生虛擬執行緒池（Virtual Threads）** 驅動的單例 `HttpClient`，大幅節省線程開銷與記憶體。
-
----
+1. **共用一個端口**：所有支援的插件都掛在同一個 HTTP 端口，各自放在專屬路徑（`/<插件名稱>/...`）。
+2. **集中外聯**：插件透過 `HttpHubAPI` 發送非同步 HTTP 請求、登記更新檢查，全服共用一個以虛擬執行緒執行的 `HttpClient`。
 
 ## 功能特性
 
 * **一個端口給所有插件**：
   * 每個插件的內容放在 `/<插件名稱>/` 底下（例如 `/customdisc/pack.zip`），路徑互不干擾。
-  * 插件停用時，它註冊的路徑會自動安全卸載。
-  * 支援 `/httphub reload`，更換端口時無縫重載。
-* **集中外聯 HTTP 請求接口（API）**：
+  * 插件停用時，它註冊的路徑會自動移除。
+  * `/httphub reload` 可在執行中更換端口。
+* **集中外聯 HTTP 請求**：
   * 提供 `HttpHubAPI.getStringAsync()` 與 `HttpHubAPI.sendAsync()`。
-  * 全伺服器共用單一 `HttpClient` 與 Java 25 虛擬執行緒池，徹底杜絕各插件自建 Selector 線程池造成的線程爆炸。
-* **集中版本檢查登記（Update Checker Hub）**：
-  * 提供 `HttpHubAPI.registerUpdateCheck()`，其他外掛無須自行維護連線輪詢與背景線程。
-  * 由 HttpHub 統一在後台向 GitHub Releases 查詢最新發行版，並由 HttpHub 自動於具備權限之管理員登入 3 秒後發送聊天室提醒。
-* **操作與調用稽核日誌（Audit Logging）**：
-  * 外部插件透過 HttpHub 進行的外聯請求與更新登記均會輸出清晰的 `[HttpHub] [Audit]` 日誌，透明紀錄連線來源與目標。
+  * 全伺服器共用一個 `HttpClient`，以虛擬執行緒執行，各插件不用自建執行緒池。
+* **集中版本檢查**：
+  * 提供 `HttpHubAPI.registerUpdateCheck()`，插件不用自己維護連線與背景執行緒。
+  * 由 HttpHub 統一向 GitHub Releases 查詢，並在有權限的管理員登入 3 秒後提醒；會照各插件 `config.yml` 的 `update-checker` 開關。
+  * 讀 GitHub 的轉址取得最新版本，不受每小時 60 次的 API 限制。
+* **稽核日誌**：
+  * 插件透過 HttpHub 發出的請求與更新登記，都會在後台留下 `[Audit]` 紀錄，清楚記錄來源與目標。
 * **`/httphub status` 狀態面板**：
-  * 即時列出伺服器運作狀態、各插件掛載端點、目前已連線/調用 API 的外部插件清單、請求計數與版本檢查結果。
-* **動態網址自動適配**：
-  * `public-url` 預設為 `auto`：玩家用什麼 IP 或網域連入伺服器，下載資源包就使用該網址，無須手動寫死。
-  * 支援放在 Nginx、Cloudflare 等反向代理後方。
-* **內建防護機制**：
-  * 單一 IP 連線速率限制（Rate Limit）、請求標頭超時斷線機制、固定執行緒保護，防止惡意連線拖垮伺服器。
-
----
+  * 列出伺服器狀態、各插件掛載的路徑、已連接的插件、請求數與版本檢查結果（本機比 GitHub 新時標示「開發版」）。
+* **自動判斷下載網址**：
+  * `public-url` 預設 `auto`：玩家用什麼 IP 或網域連進伺服器，下載網址就用那個位址。
+  * 支援放在 Nginx、Cloudflare 等反向代理後面。
+* **內建防護**：
+  * 單一 IP 連線數與每秒請求數限制、讀取標頭逾時、卡住的傳輸自動切斷、固定的處理執行緒數，避免惡意連線拖垮伺服器。
+* **設定與訊息**：
+  * 所有文字都在 `messages.yml`；`config.yml`、`messages.yml` 啟動與重載時自動補上缺少的項目。
 
 ## 支援環境
 
-* **伺服器核心**：Paper 26.3（標準穩定版）及更高版本（Java 25）
-* **相容核心**：Purpur 等標準 Paper 分支
-
----
+* **伺服器**：Paper 1.21.x、26.x（Java 21 以上）
+* **相容核心**：Purpur 等 Paper 分支
 
 ## 指令與權限
 
-本插件主指令為 `/httphub`（別名 `/hhub`）。
+主指令為 `/httphub`，別名 `/hhub`。
 
 | 指令 | 說明 | 執行端 | 權限節點 | 預設 |
 | :--- | :--- | :--- | :--- | :--- |
-| `/httphub` 或 `/httphub help` | 顯示指令說明清單 | 遊戲內 / 控制台 | `httphub.help` | 所有人 |
-| `/httphub status` | 查看伺服器狀態、掛載路徑、已連接外部插件與更新檢查統計 | 遊戲內 / 控制台 | `httphub.status` | OP |
-| `/httphub version` | 查看插件版本並檢查更新 | 遊戲內 / 控制台 | `httphub.version` | OP |
-| `/httphub reload` | 重新載入設定檔 | 遊戲內 / 控制台 | `httphub.reload` | OP |
+| `/httphub`、`/httphub help` | 顯示指令說明 | 遊戲內／控制台 | `httphub.help` | 所有人 |
+| `/httphub status` | 伺服器狀態、掛載路徑、已連接插件與更新檢查結果 | 遊戲內／控制台 | `httphub.status` | OP |
+| `/httphub version` | 查看版本並檢查更新 | 遊戲內／控制台 | `httphub.version` | OP |
+| `/httphub reload` | 重新載入設定檔 | 遊戲內／控制台 | `httphub.reload` | OP |
 
----
+> - `httphub.*`（預設 OP）包含以上全部權限
+> - 有 `httphub.version` 的管理員登入 3 秒後，若有新版本會收到提醒
+
+## 設定檔
+
+`config.yml` 主要項目：
+
+| 項目 | 說明 |
+| :--- | :--- |
+| `server.host`、`server.port` | 綁定的位址與 TCP 端口（預設 `52010`，記得在防火牆開放） |
+| `server.public-url` | 玩家下載用的網址根目錄；`auto` 使用玩家連線的位址 |
+| `server.threads`、`server.queue` | 處理執行緒數量、等待處理的連線上限 |
+| `limits.max-connections-per-ip` | 同一 IP 同時最多幾個連線 |
+| `limits.requests-per-second` | 同一 IP 每秒最多幾個請求 |
+| `limits.stall-seconds` | 連續幾秒沒有進度就切斷 |
+| `limits.header-timeout-seconds` | 讀取請求標頭的時限 |
+| `limits.max-body-kb` | POST 內容上限 |
+| `limits.trusted-proxies` | 反向代理的 IP（不受連線數限制，改用 X-Forwarded-For 當作玩家 IP） |
+| `update-checker.check-on-startup`、`update-checker.notify-on-join` | 版本檢查 |
 
 ## 開發者 API：讓你的插件使用 HttpHub
 
-外部插件可以將 HttpHub 作為共用的 HTTP 服務端（提供檔案下載）與集中外聯 HTTP 客戶端（發起請求與檢查更新）。
-
-### 1. Maven 依賴配置
-
-在你的插件 `pom.xml` 中加入：
+### 1. Maven 依賴
 
 ```xml
 <dependency>
     <groupId>clre20</groupId>
     <artifactId>HttpHub</artifactId>
-    <version>1.0.1</version>
+    <version>1.1.1</version>
     <scope>provided</scope>
 </dependency>
 ```
 
-### 2. plugin.yml 配置
-
-加入軟依賴（Softdepend）：
+### 2. plugin.yml
 
 ```yaml
 softdepend: [ HttpHub ]
 ```
 
-### 3. Java 程式碼調用範例
+> 沒裝 HttpHub 時不能碰到它的類別：先用 `getServer().getPluginManager().isPluginEnabled("HttpHub")` 確認，再呼叫 HttpHub 的 API（建議把用到 HttpHub 的程式放在獨立的類別）。
 
-#### A. 集中版本檢查登記（推薦所有外掛使用）
-省去外掛各自開啟背景連線線程，統一由 HttpHub 查詢並自動在管理員登入 3 秒後通知：
+### 3. 程式範例
+
+#### A. 集中版本檢查（建議所有插件使用）
+不用自己開連線與背景執行緒，由 HttpHub 查詢並在管理員登入 3 秒後提醒：
 
 ```java
 import clre20.httpHub.api.HttpHubAPI;
@@ -93,7 +104,7 @@ public class MyPlugin extends JavaPlugin {
         if (getServer().getPluginManager().isPluginEnabled("HttpHub") && HttpHubAPI.isAvailable()) {
             HttpHubAPI.registerUpdateCheck(this, "clre20/MyPlugin", getPluginMeta().getVersion(), "myplugin.version", info -> {
                 if (info.hasUpdate()) {
-                    getLogger().warning("發現新版本: " + info.latestVersion() + " (目前: " + info.currentVersion() + ")");
+                    getLogger().warning("New version: " + info.latestVersion() + " (current " + info.currentVersion() + ")");
                 }
             });
         }
@@ -102,124 +113,175 @@ public class MyPlugin extends JavaPlugin {
 ```
 
 #### B. 非同步發送 HTTP GET 請求
-使用伺服器共用的虛擬執行緒 HttpClient 發起請求：
+使用伺服器共用的 HttpClient：
 
 ```java
 HttpHubAPI.getStringAsync(this, "https://api.github.com/zen")
-    .thenAccept(body -> {
-        getLogger().info("GitHub 回傳: " + body);
-    })
+    .thenAccept(body -> getLogger().info("GitHub: " + body))
     .exceptionally(err -> {
-        getLogger().warning("請求失敗: " + err.getMessage());
+        getLogger().warning("Request failed: " + err.getMessage());
         return null;
     });
 ```
 
-#### C. 掛載提供資源包或網頁端點
-```java
-import clre20.httpHub.api.HttpHubProvider;
-import clre20.httpHub.api.HttpServerHub;
+#### C. 提供檔案下載或網頁端點
 
-HttpServerHub hub = HttpHubProvider.get();
+```java
+import clre20.httpHub.api.HttpHubService;
+import clre20.httpHub.api.Response;
+import clre20.httpHub.api.Route;
+
+HttpHubService hub = HttpHubService.get();        // 沒裝 HttpHub 時是 null
 if (hub != null) {
-    // 註冊 /myplugin/pack.zip 端點
-    hub.registerBytes("myplugin", "pack.zip", "application/zip", zipByteArray);
+    // /myplugin/pack.zip：從記憶體送出檔案
+    Route pack = hub.serve(this, "pack.zip", zipBytes, "application/zip");
+    String url = hub.url(player, pack);           // 給玩家的下載網址
+    // /myplugin/api/...：動態回應（在 HttpHub 的執行緒上執行，不是主執行緒）
+    hub.handlePrefix(this, "api", request -> Response.json(200, "{\"ok\":true}"));
 }
 ```
 
 ---
 
-# HttpHub (English)
+# HttpHub
 
-HttpHub is a shared HTTP server and centralized outbound HTTP gateway plugin designed for Paper 26.x servers.
+HttpHub is a shared HTTP server and central outbound HTTP gateway for Paper servers.
 
-In modern Minecraft servers, many plugins require HTTP capabilities (such as serving custom music packs, web dashboards, receiving webhooks) or making outbound HTTP calls (such as GitHub update checks and REST APIs). Running multiple standalone HTTP servers causes port conflicts and firewall overhead; similarly, maintaining independent `HttpClient` instances and thread pools leads to excessive memory consumption and thread explosion.
+Many plugins need to serve HTTP (resource packs, web panels, webhooks) or send HTTP requests (GitHub update checks, third-party APIs). Each plugin opening its own port makes firewall setup messy and causes port clashes; each plugin keeping its own `HttpClient` and thread pool makes the thread count grow out of control.
 
 With HttpHub:
-1. **Inbound Routing**: All plugins share a single port, safely routed under dedicated prefixes (e.g. `/<plugin-name>/...`).
-2. **Outbound Gateway**: External plugins leverage `HttpHubAPI` for asynchronous requests and centralized update checking, powered by a singleton `HttpClient` on **Java 25 native Virtual Threads**.
-
----
+1. **One shared port**: every supported plugin is served on the same HTTP port, each under its own path (`/<plugin-name>/...`).
+2. **Central outbound requests**: plugins send asynchronous HTTP requests and register update checks through `HttpHubAPI`, sharing one `HttpClient` that runs on virtual threads.
 
 ## Features
 
-* **Single Port for All Plugins**:
-  * Dedicated route prefixes per plugin (`/<plugin-name>/...`).
-  * Automatic unregistration upon plugin disable.
-  * Seamless port reloading via `/httphub reload`.
-* **Centralized Outbound HTTP Gateway (API)**:
-  * Exposes `HttpHubAPI.getStringAsync()` and `HttpHubAPI.sendAsync()`.
-  * Single shared `HttpClient` backed by Java 25 Virtual Threads, preventing OS thread exhaustion.
-* **Centralized Update Checking**:
-  * Exposes `HttpHubAPI.registerUpdateCheck()`.
-  * Background querying via virtual threads with automatic operator login alerts after 3 seconds.
-* **Audit Logging**:
-  * Outbound requests and registrations generate clear `[HttpHub] [Audit]` console logs for monitoring.
-* **`/httphub status` Dashboard**:
-  * Real-time metrics showing server status, registered endpoints, connected plugins, outbound request counts, and update statuses.
-* **Dynamic Auto URL Adaptation**:
-  * Automatic detection of player connection hostnames for seamless resource pack downloading without hardcoded IPs.
-
----
+* **One port for every plugin**:
+  * Each plugin's content lives under `/<plugin-name>/` (e.g. `/customdisc/pack.zip`), so paths never collide.
+  * When a plugin is disabled, its paths are removed automatically.
+  * `/httphub reload` can change the port while the server runs.
+* **Central outbound HTTP requests**:
+  * Provides `HttpHubAPI.getStringAsync()` and `HttpHubAPI.sendAsync()`.
+  * The whole server shares one `HttpClient` running on virtual threads, so plugins don't need their own thread pools.
+* **Central update checks**:
+  * Provides `HttpHubAPI.registerUpdateCheck()`, so plugins don't keep their own connections and background threads.
+  * HttpHub checks GitHub Releases and reminds admins with the permission 3 seconds after they join; it respects each plugin's `update-checker` settings in its `config.yml`.
+  * Reads GitHub's redirect to get the latest version, so the 60-requests-per-hour API limit doesn't apply.
+* **Audit log**:
+  * Requests and update registrations made through HttpHub leave an `[Audit]` line in the console with the source and target.
+* **`/httphub status` dashboard**:
+  * Server status, paths registered by each plugin, connected plugins, request counts and update check results (labelled "dev build" when the local version is newer than GitHub).
+* **Automatic download URL**:
+  * `public-url` defaults to `auto`: the download URL uses whatever IP or domain the player connected with.
+  * Works behind reverse proxies such as Nginx and Cloudflare.
+* **Built-in protection**:
+  * Per-IP connection and request-rate limits, header read timeout, automatic cut-off for stalled transfers and a fixed worker thread count, so malicious connections can't bring the server down.
+* **Config & messages**:
+  * All text is in `messages.yml`; missing keys in `config.yml` and `messages.yml` are added on start and reload.
 
 ## Requirements
 
-* **Server Core**: Paper 26.3 (Stable) or higher (Java 25).
-* **Compatible Forks**: Purpur and other standard Paper forks.
-
----
+* **Server**: Paper 1.21.x, 26.x (Java 21+)
+* **Compatible forks**: Purpur and other Paper forks
 
 ## Commands & Permissions
 
-Primary command: `/httphub` (alias `/hhub`).
+Main command: `/httphub`, alias `/hhub`.
 
-| Command | Description | Sender | Permission | Default |
+| Command | Description | Executor | Permission Node | Default |
 | :--- | :--- | :--- | :--- | :--- |
-| `/httphub help` | View command help list | Player / Console | `httphub.help` | Everyone |
-| `/httphub status` | View server status, endpoints, connected plugins and update stats | Player / Console | `httphub.status` | OP |
-| `/httphub version` | View version and check for updates | Player / Console | `httphub.version` | OP |
-| `/httphub reload` | Reload configuration | Player / Console | `httphub.reload` | OP |
+| `/httphub`, `/httphub help` | Show command help | Player / Console | `httphub.help` | Everyone |
+| `/httphub status` | Server status, paths, connected plugins and update results | Player / Console | `httphub.status` | OP |
+| `/httphub version` | Show the version and check for updates | Player / Console | `httphub.version` | OP |
+| `/httphub reload` | Reload the config | Player / Console | `httphub.reload` | OP |
 
----
+> - `httphub.*` (OP by default) grants all of the above
+> - Admins with `httphub.version` get a notice 3 seconds after joining when a new version is out
+
+## Configuration
+
+Main `config.yml` options:
+
+| Option | Description |
+| :--- | :--- |
+| `server.host`, `server.port` | Bind address and TCP port (default `52010`; open it in your firewall) |
+| `server.public-url` | Base URL for player downloads; `auto` uses the address the player connected with |
+| `server.threads`, `server.queue` | Worker threads, max connections waiting to be handled |
+| `limits.max-connections-per-ip` | Max simultaneous connections per IP |
+| `limits.requests-per-second` | Max requests per second per IP |
+| `limits.stall-seconds` | Cut a connection after this many seconds without progress |
+| `limits.header-timeout-seconds` | Time limit for reading request headers |
+| `limits.max-body-kb` | Max POST body size |
+| `limits.trusted-proxies` | Reverse proxy IPs (no connection limit; X-Forwarded-For is used as the player IP) |
+| `update-checker.check-on-startup`, `update-checker.notify-on-join` | Update checks |
 
 ## Developer API: Using HttpHub in Your Plugin
 
-External plugins can leverage HttpHub as both an inbound file server and an outbound HTTP client.
-
-### 1. Maven Dependency
+### 1. Maven dependency
 
 ```xml
 <dependency>
     <groupId>clre20</groupId>
     <artifactId>HttpHub</artifactId>
-    <version>1.0.1</version>
+    <version>1.1.1</version>
     <scope>provided</scope>
 </dependency>
 ```
 
-### 2. plugin.yml Configuration
+### 2. plugin.yml
 
 ```yaml
 softdepend: [ HttpHub ]
 ```
 
-### 3. Java Usage Examples
+> Don't touch HttpHub's classes when it isn't installed: check `getServer().getPluginManager().isPluginEnabled("HttpHub")` first, then call its API (keeping HttpHub code in a separate class is recommended).
 
-#### Centralized Update Check Registration
+### 3. Code examples
+
+#### A. Central update check (recommended for every plugin)
+No connections or background threads of your own; HttpHub checks and reminds admins 3 seconds after they join:
+
 ```java
 import clre20.httpHub.api.HttpHubAPI;
 
-if (getServer().getPluginManager().isPluginEnabled("HttpHub") && HttpHubAPI.isAvailable()) {
-    HttpHubAPI.registerUpdateCheck(this, "clre20/MyPlugin", getPluginMeta().getVersion(), "myplugin.version", info -> {
-        if (info.hasUpdate()) {
-            getLogger().warning("New version available: " + info.latestVersion());
+public class MyPlugin extends JavaPlugin {
+    @Override
+    public void onEnable() {
+        if (getServer().getPluginManager().isPluginEnabled("HttpHub") && HttpHubAPI.isAvailable()) {
+            HttpHubAPI.registerUpdateCheck(this, "clre20/MyPlugin", getPluginMeta().getVersion(), "myplugin.version", info -> {
+                if (info.hasUpdate()) {
+                    getLogger().warning("New version: " + info.latestVersion() + " (current " + info.currentVersion() + ")");
+                }
+            });
         }
-    });
+    }
 }
 ```
 
-#### Shared Outbound GET Request
+#### B. Asynchronous HTTP GET
+Using the server's shared HttpClient:
+
 ```java
-HttpHubAPI.getStringAsync(this, "https://api.example.com/data")
-    .thenAccept(body -> getLogger().info("Response: " + body));
+HttpHubAPI.getStringAsync(this, "https://api.github.com/zen")
+    .thenAccept(body -> getLogger().info("GitHub: " + body))
+    .exceptionally(err -> {
+        getLogger().warning("Request failed: " + err.getMessage());
+        return null;
+    });
+```
+
+#### C. Serve a file download or web endpoint
+
+```java
+import clre20.httpHub.api.HttpHubService;
+import clre20.httpHub.api.Response;
+import clre20.httpHub.api.Route;
+
+HttpHubService hub = HttpHubService.get();        // null when HttpHub isn't installed
+if (hub != null) {
+    // /myplugin/pack.zip: serve a file from memory
+    Route pack = hub.serve(this, "pack.zip", zipBytes, "application/zip");
+    String url = hub.url(player, pack);           // download URL for a player
+    // /myplugin/api/...: dynamic responses (run on HttpHub's threads, not the main thread)
+    hub.handlePrefix(this, "api", request -> Response.json(200, "{\"ok\":true}"));
+}
 ```
