@@ -37,7 +37,7 @@ public final class ClientHubManager implements HttpHubClientService, Listener {
         final String permission;
         final Consumer<UpdateInfo> callback;
         final AtomicInteger requests = new AtomicInteger();
-        volatile String latestVersion = "查詢中";
+        volatile String latestVersion = "";
         volatile boolean hasUpdate = false;
         volatile String reason = "";
         volatile long lastActive = System.currentTimeMillis();
@@ -78,7 +78,7 @@ public final class ClientHubManager implements HttpHubClientService, Listener {
         PluginRecord rec = getOrAdd(caller);
         rec.requests.incrementAndGet();
         rec.lastActive = System.currentTimeMillis();
-        plugin.getLogger().info("[Audit] 插件 '" + rec.pluginName + "' 透過 HttpHub 發起 HTTP GET: " + url);
+        plugin.getLogger().info(plugin.messages().console("audit-request", "plugin", rec.pluginName, "method", "GET", "url", url));
 
         HttpRequest req = HttpRequest.newBuilder()
                 .uri(URI.create(url))
@@ -96,7 +96,8 @@ public final class ClientHubManager implements HttpHubClientService, Listener {
         PluginRecord rec = getOrAdd(caller);
         rec.requests.incrementAndGet();
         rec.lastActive = System.currentTimeMillis();
-        plugin.getLogger().info("[Audit] 插件 '" + rec.pluginName + "' 透過 HttpHub 發起 HTTP " + request.method() + ": " + request.uri());
+        plugin.getLogger().info(plugin.messages().console("audit-request", "plugin", rec.pluginName, "method", request.method(),
+                "url", request.uri()));
 
         return client.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
     }
@@ -113,15 +114,17 @@ public final class ClientHubManager implements HttpHubClientService, Listener {
         String name = caller != null ? caller.getName() : "Unknown";
         PluginRecord rec = new PluginRecord(name, repo, currentVersion, permission, callback);
         rec.configFile = caller == null ? null : new java.io.File(caller.getDataFolder(), "config.yml");
+        rec.latestVersion = plugin.messages().get("status.client-checking");
         registeredPlugins.put(name, rec);
-        plugin.getLogger().info("[Audit] 插件 '" + name + "' 向 HttpHub 登記了集中更新檢查 (Repo: " + repo + ", 目前版本: " + currentVersion + ")");
+        plugin.getLogger().info(plugin.messages().console("audit-update-register", "plugin", name, "repo", repo,
+                "version", currentVersion));
         // 讀設定與查詢都在虛擬執行緒，不佔主執行緒
         Thread.ofVirtual().name("HttpHub-update-register").start(() -> {
             readToggles(rec);
             if (rec.checkOnStartup) {
                 checkPluginUpdate(rec, null);
             } else {
-                rec.latestVersion = "未檢查（已關閉）";
+                rec.latestVersion = plugin.messages().get("status.client-disabled");
             }
         });
     }
@@ -181,19 +184,20 @@ public final class ClientHubManager implements HttpHubClientService, Listener {
         clre20.httpHub.update.UpdateLookup.latest(rec.repo, "HttpHub-Central-UpdateChecker").whenComplete((tag, err) -> {
             rec.lastActive = System.currentTimeMillis();
             if (err != null) {
-                rec.latestVersion = "連線失敗";
+                rec.latestVersion = plugin.messages().get("status.client-failed");
                 rec.reason = String.valueOf(err.getCause() != null ? err.getCause().getMessage() : err.getMessage());
                 rec.hasUpdate = false;
                 rec.checkedAt = 0; // 失敗不快取，下次再試
             } else if (tag == null) {
-                rec.latestVersion = "尚無發布版本";
+                rec.latestVersion = plugin.messages().get("status.client-no-release");
                 rec.reason = "";
                 rec.hasUpdate = false;
             } else {
                 rec.latestVersion = tag;
                 int cmp = clre20.httpHub.update.UpdateLookup.compare(tag, rec.currentVersion);
                 rec.hasUpdate = cmp > 0;
-                rec.reason = rec.hasUpdate ? "發現新版本: " + tag : (cmp < 0 ? "開發版" : "已是最新版");
+                rec.reason = plugin.messages().get(rec.hasUpdate ? "status.reason-newer" : cmp < 0 ? "status.reason-dev" : "status.reason-latest",
+                        "latest", tag);
             }
             if (rec.callback != null) {
                 try {

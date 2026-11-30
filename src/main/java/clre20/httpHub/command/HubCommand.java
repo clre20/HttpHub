@@ -89,14 +89,25 @@ public final class HubCommand implements TabExecutor {
         // 顯示連接的外聯與更新插件
         if (plugin.clientHub() != null) {
             List<clre20.httpHub.api.HttpHubClientService.PluginClientInfo> clients = plugin.clientHub().getConnectedPlugins();
-            sender.sendMessage("§e=== 已連接的外聯與集中更新插件 (" + clients.size() + ") ===");
+            plugin.messages().raw(sender, "status.clients-header", "count", clients.size());
             if (clients.isEmpty()) {
-                sender.sendMessage("§7目前尚無外部插件向 HttpHub 登記外聯或更新檢查。");
+                plugin.messages().raw(sender, "status.clients-none");
             } else {
                 for (clre20.httpHub.api.HttpHubClientService.PluginClientInfo c : clients) {
-                    String updateTag = c.hasUpdate() ? "§c[有新版本: " + c.latestVersion() + "]" : "§a[最新版: " + c.latestVersion() + "]";
-                    sender.sendMessage("§f- §b" + c.pluginName() + " §7(v" + c.currentVersion() + ") " + updateTag
-                            + " §8| 請求數: §f" + c.requestCount() + " §8| Repo: §7" + c.repo());
+                    String tagKey;
+                    if (c.hasUpdate()) {
+                        tagKey = "status.client-newer";
+                    } else if (c.latestVersion() != null && c.latestVersion().matches("v?\\d+(\\.\\d+)*.*")
+                            && clre20.httpHub.update.UpdateLookup.compare(c.latestVersion(), c.currentVersion()) < 0) {
+                        tagKey = "status.client-dev";
+                    } else if (c.latestVersion() != null && c.latestVersion().matches("v?\\d+(\\.\\d+)*.*")) {
+                        tagKey = "status.client-latest";
+                    } else {
+                        tagKey = "status.client-unknown";
+                    }
+                    String updateTag = plugin.messages().get(tagKey, "latest", c.latestVersion());
+                    plugin.messages().raw(sender, "status.client-line", "plugin", c.pluginName(),
+                            "current", c.currentVersion(), "tag", updateTag, "requests", c.requestCount(), "repo", c.repo());
                 }
             }
         }
